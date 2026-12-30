@@ -27,7 +27,6 @@ jobs:
     timeout-minutes: 20
 
     steps:
-      # IMPORTANT: Must run before actions/checkout.
       - name: Configure SHA-256 Git object format
         run: |
           git config --global init.defaultObjectFormat sha256
@@ -55,7 +54,6 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: "pip"
 
       - name: Install dependencies
         run: |
@@ -245,7 +243,6 @@ jobs:
           if machine != 62:
               raise RuntimeError("Unexpected ELF architecture.")
 
-          # Payload integrity checksum: SHA-256, not Git's object hash.
           checksum = hashlib.sha256(payload).hexdigest()
 
           print("Payload SHA-256:", checksum)
@@ -396,6 +393,7 @@ jobs:
           python <<'PY'
           import json
           import re
+          import hashlib
           from pathlib import Path
 
           base = Path("public")
@@ -458,8 +456,6 @@ jobs:
 
           if not payload_file.is_file():
               raise RuntimeError("Missing ELF payload.")
-
-          import hashlib
 
           actual_checksum = hashlib.sha256(
               payload_file.read_bytes()
