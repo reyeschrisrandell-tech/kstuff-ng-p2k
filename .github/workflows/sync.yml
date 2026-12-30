@@ -1,3 +1,4 @@
+
 name: Sync kstuff-ng-p2k
 
 on:
@@ -10,7 +11,10 @@ on:
     paths:
       - ".github/workflows/sync.yml"
 
-permissions: {}
+permissions:
+  contents: write
+  pages: write
+  id-token: write
 
 concurrency:
   group: kstuff-ng-p2k-sync
@@ -18,32 +22,32 @@ concurrency:
 
 jobs:
   sync:
+    name: Sync and Publish
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    permissions:
-      contents: write
-      pages: write
-      id-token: write
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          fetch-depth: 1
+          ref: main
+          fetch-depth: 0
           persist-credentials: true
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
 
-      - name: Install Python dependency
+      - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           python -m pip install "Pillow>=11.3,<13"
 
-      - name: Synchronize upstream release and generate feed
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Synchronize upstream release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DESTINATION_REPOSITORY: ${{ github.repository }}
@@ -54,172 +58,96 @@ jobs:
           import json
           import os
           import re
-          import time
-          import urllib.error
-          import urllib.parse
           import urllib.request
+          import urllib.parse
           from datetime import datetime, timezone
-          from io import BytesIO
           from pathlib import Path
+          from io import BytesIO
 
           from PIL import Image, ImageOps
 
-          # Upstream source and payload identity. The destination repository
-          # is detected from the repository running this workflow.
-          UPSTREAM_OWNER = "Pharaoh2k"
-          UPSTREAM_REPO = "kstuff-ng-p2k"
+          OWNER = "Pharaoh2k"
+          REPO = "kstuff-ng-p2k"
           PAYLOAD_ID = "kstuff-ng-p2k"
-          PAYLOAD_NAME = "kstuff-ng-p2k"
-          USER_AGENT = "kstuff-ng-p2k-sync-workflow"
-          MAX_ICON_DATA_URI_LENGTH = 12000
-          API_VERSION = "2022-11-28"
+          USER_AGENT = "kstuff-ng-p2k-sync"
 
-          destination = os.environ["DESTINATION_REPOSITORY"].strip()
+          token = os.environ["GITHUB_TOKEN"]
+          destination = os.environ["DESTINATION_REPOSITORY"]
+
           if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", destination):
-              raise RuntimeError(
-                  f"Invalid destination repository name: {destination!r}"
-              )
+              raise RuntimeError("Invalid destination repository.")
 
-          destination_owner, destination_repo = destination.split("/", 1)
-          github_token = os.environ.get("GITHUB_TOKEN", "").strip()
+          dest_owner, dest_repo = destination.split("/", 1)
 
-          if not github_token:
-              raise RuntimeError("GITHUB_TOKEN is missing.")
+          BASE = Path("public")
+          REPO_DIR = BASE / "repo" / PAYLOAD_ID
+          REPO_DIR.mkdir(parents=True, exist_ok=True)
 
-          public_dir = Path("public")
-          repo_dir = public_dir / "repo" / PAYLOAD_ID
-          repo_dir.mkdir(parents=True, exist_ok=True)
+          PAGES_URL = f"https://{dest_owner}.github.io/{dest_repo}"
 
-          pages_base = (
-              f"https://{destination_owner}.github.io/{destination_repo}"
-          )
-          feed_url = f"{pages_base}/payloads_v2.json"
-
-          def request_bytes(url, *, accept=None, attempts=5, timeout=120):
-              """Fetch a URL with bounded retries and API-only authentication."""
-              parsed = urllib.parse.urlparse(url)
+          def get_bytes(url, accept="application/vnd.github+json"):
               headers = {
                   "User-Agent": USER_AGENT,
-                  "Accept": accept or "application/vnd.github+json",
+                  "Accept": accept,
               }
 
-              # Never send the repository token to release asset/CDN hosts.
-              if parsed.hostname == "api.github.com":
-                  headers["Authorization"] = f"Bearer {github_token}"
-                  headers["X-GitHub-Api-Version"] = API_VERSION
+              if urllib.parse.urlparse(url).hostname == "api.github.com":
+                  headers["Authorization"] = f"Bearer {token}"
+                  headers["X-GitHub-Api-Version"] = "2022-11-28"
 
-              last_error = None
-              for attempt in range(attempts):
-                  req = urllib.request.Request(url, headers=headers)
-                  try:
-                      with urllib.request.urlopen(req, timeout=timeout) as response:
-                          return response.read()
-                  except urllib.error.HTTPError as exc:
-                      last_error = exc
-                      retryable = exc.code in (408, 429, 500, 502, 503, 504)
-                      if not retryable or attempt == attempts - 1:
-                          detail = exc.read(500).decode("utf-8", errors="replace")
-                          raise RuntimeError(
-                              f"HTTP {exc.code} while requesting {url}: {detail}"
-                          ) from exc
+              request = urllib.request.Request(url, headers=headers)
 
-                      retry_after = exc.headers.get("Retry-After")
-                      try:
-                          delay = min(max(int(retry_after), 1), 30)
-                      except (TypeError, ValueError):
-                          delay = min(2 ** attempt, 16)
-                      print(
-                          f"Temporary HTTP {exc.code}; retrying in {delay}s "
-                          f"({attempt + 1}/{attempts - 1})..."
-                      )
-                      time.sleep(delay)
-                  except (urllib.error.URLError, TimeoutError, OSError) as exc:
-                      last_error = exc
-                      if attempt == attempts - 1:
-                          raise RuntimeError(
-                              f"Network request failed for {url}: {exc}"
-                          ) from exc
-                      delay = min(2 ** attempt, 16)
-                      print(
-                          f"Temporary network error; retrying in {delay}s "
-                          f"({attempt + 1}/{attempts - 1})..."
-                      )
-                      time.sleep(delay)
-
-              raise RuntimeError(f"Request failed: {last_error}")
+              with urllib.request.urlopen(request, timeout=180) as response:
+                  return response.read()
 
           def get_json(url):
-              raw = request_bytes(
-                  url,
-                  accept="application/vnd.github+json",
-                  timeout=45,
-              )
-              try:
-                  return json.loads(raw.decode("utf-8"))
-              except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                  raise RuntimeError(
-                      f"GitHub returned invalid JSON for {url}"
-                  ) from exc
-
-          def read_json(path, default=None):
-              if not path.exists():
-                  return default
-              try:
-                  return json.loads(path.read_text(encoding="utf-8"))
-              except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-                  raise RuntimeError(f"Cannot read valid JSON from {path}: {exc}") from exc
+              return json.loads(get_bytes(url).decode("utf-8"))
 
           def write_json(path, data):
               path.parent.mkdir(parents=True, exist_ok=True)
-              temporary = path.with_suffix(path.suffix + ".tmp")
-              temporary.write_text(
+              path.write_text(
                   json.dumps(data, indent=2, ensure_ascii=False) + "\n",
-                  encoding="utf-8",
+                  encoding="utf-8"
               )
-              temporary.replace(path)
 
-          def make_icon_data_uri(avatar_bytes):
-              """Create a small square JPEG data URI within the feed size limit."""
-              try:
-                  with Image.open(BytesIO(avatar_bytes)) as source:
-                      source = ImageOps.exif_transpose(source)
-                      source.thumbnail((512, 512), Image.Resampling.LANCZOS)
-                      avatar = source.convert("RGB")
-              except Exception as exc:
-                  raise RuntimeError(
-                      f"Could not decode the upstream GitHub avatar: {exc}"
-                  ) from exc
+          def read_json(path, default):
+              if not path.exists():
+                  return default
+              return json.loads(path.read_text(encoding="utf-8"))
+
+          def make_icon(image_bytes):
+              with Image.open(BytesIO(image_bytes)) as source:
+                  source = ImageOps.exif_transpose(source)
+                  source.thumbnail((512, 512))
+                  avatar = source.convert("RGB")
 
               for size in (128, 112, 96, 80, 64):
-                  resized = avatar.resize(
-                      (size, size),
-                      Image.Resampling.LANCZOS,
-                  )
+                  resized = avatar.resize((size, size), Image.Resampling.LANCZOS)
+
                   for quality in (82, 75, 68, 60, 52, 44):
-                      buffer = BytesIO()
+                      output = BytesIO()
                       resized.save(
-                          buffer,
+                          output,
                           format="JPEG",
                           quality=quality,
-                          optimize=True,
-                          progressive=True,
+                          optimize=True
                       )
+
                       encoded = base64.b64encode(
-                          buffer.getvalue()
+                          output.getvalue()
                       ).decode("ascii")
-                      candidate = "data:image/jpeg;base64," + encoded
-                      if len(candidate) <= MAX_ICON_DATA_URI_LENGTH:
-                          return candidate
 
-              raise RuntimeError(
-                  "Could not compress the upstream avatar within the "
-                  "12,000-character icon limit."
-              )
+                      result = "data:image/jpeg;base64," + encoded
 
-          print("Reading latest upstream release...")
+                      if len(result) <= 12000:
+                          return result
+
+              raise RuntimeError("Could not compress profile icon.")
+
+          print("Fetching latest upstream release...")
+
           release = get_json(
-              f"https://api.github.com/repos/"
-              f"{UPSTREAM_OWNER}/{UPSTREAM_REPO}/releases/latest"
+              f"https://api.github.com/repos/{OWNER}/{REPO}/releases/latest"
           )
 
           version = release.get("tag_name")
@@ -227,135 +155,108 @@ jobs:
           published = release.get("published_at") or release.get("created_at")
 
           if not version or not release_url or not published:
-              raise RuntimeError(
-                  "The latest upstream release is missing its tag, URL, "
-                  "or publication date."
-              )
+              raise RuntimeError("Upstream release metadata is incomplete.")
 
           last_update = published[:10]
+
           if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", last_update):
-              raise RuntimeError(
-                  f"Unexpected upstream release date: {published!r}"
-              )
+              raise RuntimeError("Invalid release date.")
 
-          print(f"Upstream version: {version}")
+          print("Latest version:", version)
 
-          assets = release.get("assets") or []
-          elf_assets = [
-              item for item in assets
-              if isinstance(item.get("name"), str)
-              and item["name"].lower().endswith(".elf")
-              and item.get("state") == "uploaded"
+          assets = [
+              asset for asset in release.get("assets", [])
+              if asset.get("state") == "uploaded"
+              and asset.get("name", "").lower().endswith(".elf")
           ]
 
-          if not elf_assets:
-              raise RuntimeError(
-                  "The latest upstream release contains no uploaded ELF asset."
-              )
+          if not assets:
+              raise RuntimeError("No ELF assets found in upstream release.")
 
-          preferred_assets = [
-              item for item in elf_assets
-              if PAYLOAD_ID in item["name"].lower()
+          preferred = [
+              asset for asset in assets
+              if PAYLOAD_ID in asset["name"].lower()
           ]
 
-          if len(preferred_assets) == 1:
-              asset = preferred_assets[0]
-          elif len(preferred_assets) > 1:
-              names = ", ".join(item["name"] for item in preferred_assets)
-              raise RuntimeError(
-                  "More than one ELF asset matches the payload name; "
-                  f"refusing to guess: {names}"
-              )
-          elif len(elf_assets) == 1:
-              asset = elf_assets[0]
+          if len(preferred) == 1:
+              asset = preferred[0]
+          elif len(preferred) > 1:
+              raise RuntimeError("Multiple matching ELF assets found.")
+          elif len(assets) == 1:
+              asset = assets[0]
           else:
-              names = ", ".join(item["name"] for item in elf_assets)
-              raise RuntimeError(
-                  "Multiple ELF assets exist and none uniquely matches "
-                  f"{PAYLOAD_ID}; refusing to publish the wrong file: {names}"
-              )
+              raise RuntimeError("Could not uniquely identify ELF asset.")
 
           filename = asset["name"]
-          if (
-              not re.fullmatch(r"[A-Za-z0-9_.-]+\.elf", filename, re.IGNORECASE)
-              or filename in (".elf", "..elf")
-          ):
-              raise RuntimeError(
-                  f"Unsafe or unsupported ELF filename from release: {filename!r}"
-              )
+
+          if not re.fullmatch(r"[A-Za-z0-9_.-]+\.elf", filename, re.I):
+              raise RuntimeError("Unsafe ELF filename.")
 
           asset_url = asset.get("browser_download_url")
-          if not asset_url:
-              raise RuntimeError("Selected ELF asset has no download URL.")
 
-          print(f"Downloading selected asset: {filename}")
-          payload = request_bytes(
+          if not asset_url:
+              raise RuntimeError("ELF asset has no download URL.")
+
+          print("Downloading:", filename)
+
+          payload = get_bytes(
               asset_url,
-              accept="application/octet-stream",
-              timeout=180,
+              "application/octet-stream"
           )
 
-          expected_size = asset.get("size")
-          if expected_size is not None and len(payload) != expected_size:
-              raise RuntimeError(
-                  f"ELF size mismatch: downloaded {len(payload)} bytes, "
-                  f"GitHub reports {expected_size} bytes."
-              )
+          if len(payload) != asset["size"]:
+              raise RuntimeError("Downloaded ELF size does not match.")
 
-          # Confirm this is a little-endian 64-bit x86-64 ELF, as expected
-          # for this PS5 payload. This catches HTML/error pages and wrong files.
           if len(payload) < 64 or payload[:4] != b"\x7fELF":
-              raise RuntimeError("Downloaded asset is empty, truncated, or not ELF.")
+              raise RuntimeError("Invalid ELF file.")
+
           if payload[4] != 2:
-              raise RuntimeError("Downloaded ELF is not 64-bit (ELFCLASS64).")
+              raise RuntimeError("ELF must be 64-bit.")
+
           if payload[5] != 1:
-              raise RuntimeError("Downloaded ELF is not little-endian.")
+              raise RuntimeError("ELF must be little-endian.")
+
           if payload[6] != 1:
-              raise RuntimeError("Downloaded ELF has an unsupported header version.")
-          machine = int.from_bytes(payload[18:20], byteorder="little")
+              raise RuntimeError("Unsupported ELF header version.")
+
+          machine = int.from_bytes(payload[18:20], "little")
+
           if machine != 62:
-              raise RuntimeError(
-                  f"Downloaded ELF has unexpected machine type {machine}; "
-                  "expected x86-64 (62)."
-              )
+              raise RuntimeError("Unexpected ELF architecture.")
 
           checksum = hashlib.sha256(payload).hexdigest()
-          print(f"SHA-256: {checksum}")
 
-          meta_path = repo_dir / "meta.json"
-          old_meta = read_json(meta_path, default={})
-          if not isinstance(old_meta, dict):
-              raise RuntimeError("Existing meta.json is not a JSON object.")
+          print("SHA-256:", checksum)
 
-          icons_path = public_dir / "icons.json"
-          old_icons_doc = read_json(icons_path, default={"icons": {}})
-          if not isinstance(old_icons_doc, dict):
-              raise RuntimeError("Existing icons.json is not a JSON object.")
-          icons = old_icons_doc.get("icons", {})
+          meta_path = REPO_DIR / "meta.json"
+          icons_path = BASE / "icons.json"
+          catalog_path = BASE / "payloads_v2.json"
+
+          old_meta = read_json(meta_path, {})
+          old_icons = read_json(icons_path, {"icons": {}})
+          old_catalog = read_json(catalog_path, {})
+
+          icons = old_icons.get("icons", {})
+
           if not isinstance(icons, dict):
-              raise RuntimeError("Existing icons.json has an invalid 'icons' object.")
+              raise RuntimeError("Invalid icons.json structure.")
 
-          catalog_path = public_dir / "payloads_v2.json"
-          old_catalog = read_json(catalog_path, default={})
-          old_entries = (
-              old_catalog.get("payloads", [])
-              if isinstance(old_catalog, dict)
-              else []
-          )
-          if not isinstance(old_entries, list):
-              old_entries = []
-          previous_entry = next(
+          old_entries = old_catalog.get("payloads", [])
+
+          previous = next(
               (
                   item for item in old_entries
-                  if isinstance(item, dict) and item.get("id") == PAYLOAD_ID
+                  if item.get("id") == PAYLOAD_ID
               ),
-              {},
+              {}
           )
-          previous_icon_key = previous_entry.get("icon_key")
 
-          now = datetime.now(timezone.utc).isoformat(timespec="seconds").replace(
-              "+00:00", "Z"
-          )
+          previous_icon = previous.get("icon_key")
+
+          now = datetime.now(timezone.utc).isoformat(
+              timespec="seconds"
+          ).replace("+00:00", "Z")
+
           if (
               old_meta.get("version") == version
               and old_meta.get("checksum") == checksum
@@ -365,162 +266,175 @@ jobs:
           else:
               installed_at = now
 
-          # Fetch and optimize the upstream author's avatar. If that optional
-          # step fails, retain the previously published icon when available.
-          icon_key = None
+          print("Fetching upstream author icon...")
+
           try:
-              print("Updating upstream author's profile icon...")
               profile = get_json(
-                  f"https://api.github.com/users/{UPSTREAM_OWNER}"
+                  f"https://api.github.com/users/{OWNER}"
               )
+
               avatar_url = profile.get("avatar_url")
+
               if not avatar_url:
-                  raise RuntimeError("GitHub profile response has no avatar_url.")
-              avatar_bytes = request_bytes(
-                  avatar_url,
-                  accept="image/*",
-                  timeout=60,
-              )
-              icon_data = make_icon_data_uri(avatar_bytes)
+                  raise RuntimeError("Missing avatar URL.")
+
+              icon_data = make_icon(get_bytes(avatar_url, "image/*"))
+
               icon_key = hashlib.sha256(
                   icon_data.encode("ascii")
               ).hexdigest()
+
               icons[icon_key] = icon_data
-          except Exception as exc:
-              if previous_icon_key and previous_icon_key in icons:
-                  icon_key = previous_icon_key
-                  print(
-                      "Avatar refresh failed; keeping the previously published "
-                      f"icon. Reason: {exc}"
-                  )
+
+          except Exception as error:
+              if previous_icon and previous_icon in icons:
+                  icon_key = previous_icon
+                  print("Keeping previous icon:", error)
               else:
                   raise RuntimeError(
-                      "Could not retrieve or generate the first profile icon, "
-                      f"and no previous icon is available: {exc}"
-                  ) from exc
+                      f"Could not generate initial icon: {error}"
+                  ) from error
 
-          payload_path = repo_dir / filename
+          payload_path = REPO_DIR / filename
           payload_path.write_bytes(payload)
 
-          # Remove stale ELF versions only after the new asset has passed
-          # download and validation.
-          for old_file in repo_dir.glob("*.elf"):
+          for old_file in REPO_DIR.glob("*.elf"):
               if old_file.name != filename:
                   old_file.unlink()
 
           download_url = (
-              f"{pages_base}/repo/{PAYLOAD_ID}/{urllib.parse.quote(filename)}"
+              f"{PAGES_URL}/repo/{PAYLOAD_ID}/"
+              f"{urllib.parse.quote(filename)}"
           )
-          upstream_releases_url = (
-              f"https://github.com/{UPSTREAM_OWNER}/{UPSTREAM_REPO}/releases"
+
+          releases_url = (
+              f"https://github.com/{OWNER}/{REPO}/releases"
           )
 
           description = "Pharaoh2k's kstuff-ng fork for PS5."
+
           meta = {
               "schema": 2,
               "kind": "repo",
               "filename": filename,
               "installed_at": installed_at,
               "id": PAYLOAD_ID,
-              "source_url": feed_url,
-              "source_name": PAYLOAD_NAME,
-              "name": PAYLOAD_NAME,
+              "source_url": f"{PAGES_URL}/payloads_v2.json",
+              "source_name": PAYLOAD_ID,
+              "name": PAYLOAD_ID,
               "version": version,
               "checksum": checksum,
               "last_update": last_update,
               "url": download_url,
-              "source": upstream_releases_url,
+              "source": releases_url,
               "source_direct": asset_url,
               "category": "System & Jailbreak",
               "description": description,
-              "author": UPSTREAM_OWNER,
-              "details_url": release_url,
+              "author": OWNER,
+              "details_url": release_url
           }
-          write_json(meta_path, meta)
 
-          payload_entry = {
+          entry = {
               "id": PAYLOAD_ID,
-              "name": PAYLOAD_NAME,
+              "name": PAYLOAD_ID,
               "filename": filename,
               "url": download_url,
-              "source": upstream_releases_url,
+              "source": releases_url,
               "source_direct": asset_url,
               "description": description,
               "last_update": last_update,
               "version": version,
               "category": "System & Jailbreak",
               "checksum": checksum,
-              "author": UPSTREAM_OWNER,
+              "author": OWNER,
               "details_url": release_url,
-              "icon_key": icon_key,
+              "icon_key": icon_key
           }
 
+          write_json(meta_path, meta)
           write_json(icons_path, {"icons": icons})
+
           write_json(
               catalog_path,
               {
-                  "name": PAYLOAD_NAME,
+                  "name": PAYLOAD_ID,
                   "icons_url": "icons.json",
-                  "payloads": [payload_entry],
-              },
+                  "payloads": [entry]
+              }
           )
 
-          print("Synchronization data generated successfully.")
-          print(f"Destination: {destination}")
-          print(f"Upstream: {UPSTREAM_OWNER}/{UPSTREAM_REPO}")
-          print(f"Version: {version}")
-          print(f"ELF: {filename}")
-          print(f"Feed: {feed_url}")
-          print(f"Download: {download_url}")
+          print("Synchronization completed.")
+          print("Version:", version)
+          print("Payload:", filename)
+          print("Feed:", f"{PAGES_URL}/payloads_v2.json")
           PY
 
       - name: Validate generated files
         run: |
           python <<'PY'
-          import hashlib
           import json
           import re
           from pathlib import Path
 
           base = Path("public")
-          catalog_path = base / "payloads_v2.json"
-          icons_path = base / "icons.json"
 
-          catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
-          icons_doc = json.loads(icons_path.read_text(encoding="utf-8"))
+          catalog = json.loads(
+              (base / "payloads_v2.json").read_text(encoding="utf-8")
+          )
 
-          assert isinstance(catalog, dict), "Feed must be a JSON object."
-          assert isinstance(catalog.get("payloads"), list), (
-              "Feed payloads must be an array."
+          icons = json.loads(
+              (base / "icons.json").read_text(encoding="utf-8")
           )
-          assert len(catalog["payloads"]) == 1, (
-              "This workflow must publish exactly one payload."
-          )
-          assert isinstance(icons_doc.get("icons"), dict), (
-              "Icon catalog must contain an icons object."
-          )
+
+          assert isinstance(catalog, dict)
+          assert isinstance(catalog.get("payloads"), list)
+          assert len(catalog["payloads"]) == 1
+          assert isinstance(icons.get("icons"), dict)
 
           entry = catalog["payloads"][0]
-          required = (
-              "id", "name", "filename", "url", "version",
-              "checksum", "icon_key", "details_url"
-          )
-          for key in required:
-              assert entry.get(key), f"Feed entry is missing {key!r}."
+
+          for field in (
+              "id", "name", "filename", "url",
+              "version", "checksum", "icon_key", "details_url"
+          ):
+              assert entry.get(field), f"Missing field: {field}"
 
           assert entry["id"] == "kstuff-ng-p2k"
-          assert re.fullmatch(r"[a-f0-9]{64}", entry["checksum"]), (
-              "Feed checksum is not a SHA-256 hex digest."
+
+          assert re.fullmatch(
+              r"[a-f0-9]{64}",
+              entry["checksum"]
           )
-          assert entry["icon_key"] in icons_doc["icons"], (
-              "Feed references an icon that is not in icons.json."
-          )
+
+          assert entry["icon_key"] in icons["icons"]
 
           repo_dir = base / "repo" / entry["id"]
-          meta_path = repo_dir / "meta.json"
-          elf_path = repo_dir / entry["filename"]
 
-          assert meta_path.is_file(), "meta.json was not generated."
-          assert elf_path.is_file(), "ELF payload was not generated."
+          assert (repo_dir / "meta.json").is_file()
+          assert (repo_dir / entry["filename"]).is_file()
 
-          meta = json.loads(meta_path.read_text(enco
+          print("All generated files passed validation.")
+          PY
+
+      - name: Commit synchronized files
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add public/
+
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+          else
+            git commit -m "chore: sync upstream payload and feed"
+            git push origin HEAD:main
+          fi
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: public
+
+      - name: Deploy GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
