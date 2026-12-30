@@ -1,0 +1,22 @@
+{
+  "name": "kstuff-ng-p2k",
+  "icons_url": "icons.json",
+  "payloads": [
+    {
+      "id": "kstuff-ng-p2k",
+      "name": "kstuff-ng-p2k",
+      "filename": "kstuff-ng-p2k-1.06.3.elf",
+      "url": "https://reyeschrisrandell-tech.github.io/kstuff-ng-p2k/repo/kstuff-ng-p2k/kstuff-ng-p2k-1.06.3.elf",
+      "source": "https://github.com/Pharaoh2k/kstuff-ng-p2k/releases",
+      "source_direct": "https://github.com/Pharaoh2k/kstuff-ng-p2k/releases/download/v1.06-p2k.3/kstuff-ng-p2k-1.06.3.elf",
+      "description": "Pharaoh2k's kstuff-ng fork for PS5.",
+      "last_update": "2026-12-29",
+      "version": "v1.06-p2k.3",
+      "category": "System & Jailbreak",
+      "checksum": "1d159290460f1701d7f35a5871ed5e28db05f7d7f0705471a773aa7a2da05a3d",
+      "author": "Pharaoh2k",
+      "details_url": "https://github.com/Pharaoh2k/kstuff-ng-p2k/releases/tag/v1.06-p2k.3",
+      "icon_key": "9275b6a4963f06cba598a3adf5cb58041bc313072c378a3114779471f04b2242"
+    }
+  ]
+}
