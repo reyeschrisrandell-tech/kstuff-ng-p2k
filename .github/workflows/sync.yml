@@ -24,9 +24,16 @@ jobs:
   sync:
     name: Sync and Publish
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
 
     steps:
+      # IMPORTANT: Must run before actions/checkout.
+      - name: Configure SHA-256 Git object format
+        run: |
+          git config --global init.defaultObjectFormat sha256
+          echo "Configured Git default object format:"
+          git config --global --get init.defaultObjectFormat
+
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
@@ -34,10 +41,21 @@ jobs:
           fetch-depth: 0
           persist-credentials: true
 
+      - name: Verify Git object format
+        run: |
+          FORMAT="$(git rev-parse --show-object-format)"
+          echo "Repository object format: $FORMAT"
+
+          if [ "$FORMAT" != "sha256" ]; then
+            echo "::error::Expected SHA-256 Git object format, got $FORMAT"
+            exit 1
+          fi
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: "pip"
 
       - name: Install dependencies
         run: |
@@ -122,7 +140,10 @@ jobs:
                   avatar = source.convert("RGB")
 
               for size in (128, 112, 96, 80, 64):
-                  resized = avatar.resize((size, size), Image.Resampling.LANCZOS)
+                  resized = avatar.resize(
+                      (size, size),
+                      Image.Resampling.LANCZOS
+                  )
 
                   for quality in (82, 75, 68, 60, 52, 44):
                       output = BytesIO()
@@ -224,9 +245,10 @@ jobs:
           if machine != 62:
               raise RuntimeError("Unexpected ELF architecture.")
 
+          # Payload integrity checksum: SHA-256, not Git's object hash.
           checksum = hashlib.sha256(payload).hexdigest()
 
-          print("SHA-256:", checksum)
+          print("Payload SHA-256:", checksum)
 
           meta_path = REPO_DIR / "meta.json"
           icons_path = BASE / "icons.json"
@@ -378,42 +400,76 @@ jobs:
 
           base = Path("public")
 
+          catalog_path = base / "payloads_v2.json"
+          icons_path = base / "icons.json"
+
+          if not catalog_path.is_file():
+              raise RuntimeError("payloads_v2.json was not generated.")
+
+          if not icons_path.is_file():
+              raise RuntimeError("icons.json was not generated.")
+
           catalog = json.loads(
-              (base / "payloads_v2.json").read_text(encoding="utf-8")
+              catalog_path.read_text(encoding="utf-8")
           )
 
           icons = json.loads(
-              (base / "icons.json").read_text(encoding="utf-8")
+              icons_path.read_text(encoding="utf-8")
           )
 
-          assert isinstance(catalog, dict)
-          assert isinstance(catalog.get("payloads"), list)
-          assert len(catalog["payloads"]) == 1
-          assert isinstance(icons.get("icons"), dict)
+          if not isinstance(catalog, dict):
+              raise RuntimeError("Invalid catalog structure.")
+
+          if not isinstance(catalog.get("payloads"), list):
+              raise RuntimeError("Catalog payloads must be a list.")
+
+          if len(catalog["payloads"]) != 1:
+              raise RuntimeError("Expected exactly one payload entry.")
+
+          if not isinstance(icons.get("icons"), dict):
+              raise RuntimeError("Invalid icons structure.")
 
           entry = catalog["payloads"][0]
 
-          for field in (
+          required = (
               "id", "name", "filename", "url",
               "version", "checksum", "icon_key", "details_url"
-          ):
-              assert entry.get(field), f"Missing field: {field}"
-
-          assert entry["id"] == "kstuff-ng-p2k"
-
-          assert re.fullmatch(
-              r"[a-f0-9]{64}",
-              entry["checksum"]
           )
 
-          assert entry["icon_key"] in icons["icons"]
+          for field in required:
+              if not entry.get(field):
+                  raise RuntimeError(f"Missing field: {field}")
+
+          if entry["id"] != "kstuff-ng-p2k":
+              raise RuntimeError("Unexpected payload ID.")
+
+          if not re.fullmatch(r"[a-f0-9]{64}", entry["checksum"]):
+              raise RuntimeError("Invalid SHA-256 checksum.")
+
+          if entry["icon_key"] not in icons["icons"]:
+              raise RuntimeError("Payload icon is missing.")
 
           repo_dir = base / "repo" / entry["id"]
 
-          assert (repo_dir / "meta.json").is_file()
-          assert (repo_dir / entry["filename"]).is_file()
+          if not (repo_dir / "meta.json").is_file():
+              raise RuntimeError("Missing meta.json.")
+
+          payload_file = repo_dir / entry["filename"]
+
+          if not payload_file.is_file():
+              raise RuntimeError("Missing ELF payload.")
+
+          import hashlib
+
+          actual_checksum = hashlib.sha256(
+              payload_file.read_bytes()
+          ).hexdigest()
+
+          if actual_checksum != entry["checksum"]:
+              raise RuntimeError("ELF SHA-256 checksum mismatch.")
 
           print("All generated files passed validation.")
+          print("SHA-256 checksum verified.")
           PY
 
       - name: Commit synchronized files
